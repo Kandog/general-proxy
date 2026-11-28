@@ -1,0 +1,13 @@
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+logs/
+dist/
+# The original Router proxy, kept locally as reference only (it has its own
+# git history and a .env with live credentials).
+Router/
+# GovAI's own API document (vendor material, not ours to publish).
+API_document.json

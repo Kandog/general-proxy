@@ -1,0 +1,7 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+httpx>=0.27
+oracledb>=2.0      # usage store (thin mode: no Oracle client needed)
+truststore>=0.9    # trust the Windows certificate store (corporate HTTPS inspection)
+# tests only
+pytest>=8

@@ -15,7 +15,6 @@ from .common import (
     closing,
     dumps,
     estimate_tokens,
-    is_govai_model,
     log_request,
     messages_chars,
     prime,
@@ -160,14 +159,20 @@ def usage_block(usage: dict[str, int] | None, prompt_text: str, completion_text:
 @router.get("/v1/models")
 @router.get("/models")
 async def list_models(request: Request):
-    settings = request.app.state.settings
     now = int(time.time())
-    models = [{"id": m, "object": "model", "created": now, "owned_by": "govai"} for m in settings.models]
-    seen = set(settings.models)
-    for m in await request.app.state.local.list_models():
-        if m["id"] not in seen:
-            seen.add(m["id"])
-            models.append({"id": m["id"], "object": "model", "created": m.get("created", now), "owned_by": m.get("owned_by", "local")})
+    models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for b in request.app.state.runtime.backends:
+        # Listed models first; an OpenAI-compatible endpoint that lists none
+        # (the default, typically) is asked for its own list.
+        entries = [{"id": m} for m in b.endpoint.models]
+        if not entries and b.kind == "openai":
+            entries = await b.client.list_models()
+        for m in entries:
+            if m["id"] not in seen:
+                seen.add(m["id"])
+                models.append({"id": m["id"], "object": "model", "created": m.get("created", now),
+                               "owned_by": m.get("owned_by", b.name)})
     if request.headers.get("anthropic-version"):
         data = [{"type": "model", "id": m["id"], "display_name": m["id"], "created_at": "2024-01-01T00:00:00Z"} for m in models]
         return {"data": data, "has_more": False, "first_id": data[0]["id"] if data else None, "last_id": data[-1]["id"] if data else None}
@@ -184,8 +189,7 @@ async def get_model(model_id: str, request: Request):
 @router.post("/v1/chat/completions")
 @router.post("/chat/completions")
 async def chat_completions(request: Request):
-    settings = request.app.state.settings
-    client = request.app.state.govai
+    runtime = request.app.state.runtime
     recorder = request.app.state.recorder
     raw = await request.body()
     try:
@@ -194,13 +198,17 @@ async def chat_completions(request: Request):
         body = None
     info = request_info(request, "chat/completions", body)
 
-    # Routing: GovAI models are translated here; everything else (including
-    # bodies this proxy cannot parse) goes to the local AI server untouched.
-    if not isinstance(body, dict) or not is_govai_model(info.model, settings):
-        log_request(info, body, raw, settings)
-        return await request.app.state.local.forward(request, "chat/completions", raw, info, recorder)
-    info.route = "govai"
-    log_request(info, body, raw, settings)
+    # Routing: the endpoint that lists the model, else the default endpoint.
+    # GovAI-kind endpoints are translated here; OpenAI-compatible ones (and
+    # bodies this proxy cannot parse) are passed through untouched.
+    backend = runtime.route(info.model if isinstance(body, dict) else None)
+    if backend is None:
+        return openai_error(404, f"No endpoint serves model {info.model!r} and no default endpoint is configured.")
+    info.route = backend.name
+    log_request(info, body, raw, runtime.settings)
+    if backend.kind != "govai" or not isinstance(body, dict):
+        return await backend.client.forward(request, "chat/completions", raw, info, recorder)
+    settings, client = backend.settings, backend.client
     if not body.get("messages"):
         return openai_error(400, "'messages' is required.")
 

@@ -40,10 +40,6 @@ def request_info(request: Request, endpoint: str, body: Any) -> RequestInfo:
     )
 
 
-def is_govai_model(model: str | None, settings: Settings) -> bool:
-    return bool(model) and model in settings.models
-
-
 def log_request(info: RequestInfo, body: Any, raw: bytes, settings: Settings) -> None:
     """Router-style request line: size, model, user turns, start of the last user message."""
     messages = body.get("messages") if isinstance(body, dict) else None

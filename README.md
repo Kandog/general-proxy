@@ -45,6 +45,43 @@ LM Studio and llama.cpp builds do.
 | No Anthropic API | `POST /v1/messages` (streaming + non-streaming) |
 | Hidden municipal-assistant system prompt | `SYSTEM_PREFIX` opens the proxy's system prompt |
 
+## Admin page (`/admin`)
+
+Endpoints, models, keys and the other runtime settings are edited on `/admin`, without a restart:
+
+- **Endpoints:** any number. Each has a name, a kind, a URL, an API key, the models it serves, and
+  options. **GovAI (translated)** endpoints get the GovAI translation: text only, emulated tools,
+  Anthropic API, max tokens, always-stream, system prompt prefix, timeout fallback.
+  **OpenAI-compatible** endpoints (LM Studio, llama.cpp, another proxy) are passed through unchanged,
+  with their own key header and timeouts. A request goes to the enabled endpoint that lists its
+  model. One OpenAI-compatible endpoint is the **default**, for every other model and every other
+  `/v1` path. **Test connection** checks a saved endpoint live.
+- **Client API keys:** add or remove the keys clients use.
+- **General:** CORS, trusted proxies, request size limit, recording failed requests, prompt preview
+  in the log, full GovAI logging, and HTTPS trust (Windows store or a CA bundle).
+
+Saving checks the settings first (valid URLs, unique names, no model on two endpoints, one
+default, at least one client key) and refuses with the reasons if anything is wrong. Requests
+already running finish on the old settings. `proxy.log` gets a line naming what changed, never
+the values.
+
+**Where settings live:** `data/settings.json`. On first start it is created from `.env`, so an
+existing deployment behaves the same. From then on, edit runtime settings on the page; the same
+values in `.env` are ignored, and the startup log says which. The previous version is kept as
+`settings.json.bak`. The file holds keys: `iis-setup.ps1` limits the `data` folder to SYSTEM,
+Administrators and the app pool. `web.config` never serves it, and it is not in git or the zip.
+
+**Access** (set in `.env`, not on the page):
+- `ADMIN_PASSWORD`: HTTP Basic login, any user name. If it's empty, `/admin` doesn't exist (404).
+- `ADMIN_ALLOWED_IPS`: client IPs or networks allowed in. The default is the machine itself only;
+  everyone else gets 404. Under IIS this is the real client IP from `X-Real-IP`.
+- Failed logins are limited to 10 per minute per IP. Saving needs the form's own token, so another
+  website can't submit changes through a browser that is logged in. Secrets are never sent to the
+  browser: the page shows the last 4 characters, and a blank key field keeps the stored key.
+
+`claude-govai.ps1` and `vscode-govai.ps1` still read `PROXY_API_KEY` from `.env`. If you remove
+that key on `/admin`, put one of the remaining keys in `.env` for them.
+
 ## Security, client IP and usage (from the Router)
 
 - **API key required** on every `/v1` request: `X-API-KEY` / `x-api-key`, `Authorization: Bearer`,
@@ -76,6 +113,7 @@ LM Studio and llama.cpp builds do.
 | `web.config`, `iis-setup.ps1` | IIS hosting and the one-time server setup |
 | `build-deploy.ps1` | Run the tests, then build the server zip in `dist\` (without `.env`) |
 | `oracle-schema.sql` | The usage table and its indexes |
+| `data/settings.json` | Runtime settings written by `/admin` (created on first start; not in git) |
 | `claude-govai.ps1` | Start the Claude Code CLI against the proxy |
 | `vscode-govai.ps1` | Point the Claude Code VS Code extension at the proxy, or back |
 

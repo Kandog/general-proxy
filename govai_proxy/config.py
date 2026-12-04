@@ -112,6 +112,14 @@ class Settings:
     # Also record upstream error responses (4xx/5xx) as usage rows.
     record_non_2xx: bool = False
 
+    # -------------------------------------------------------------- admin
+    # /admin password (any user name). Empty: the admin page is switched off.
+    admin_password: str = ""
+    # Client IPs (or networks) allowed to open /admin; everyone else gets 404.
+    admin_allowed_ips: str = "127.0.0.1/32,::1/128"
+    # Folder for settings.json (written by /admin; holds secrets).
+    data_dir: str = str(PROJECT_DIR / "data")
+
     # ------------------------------------------------------------ logging
     host: str = "127.0.0.1"
     port: int = 8787
@@ -182,6 +190,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = DEFAULT_ENV_FILE) ->
         oracle_pool_max=int_env("ORACLE_POOL_MAX", 4),
         usage_retention_days=int_env("USAGE_RETENTION_DAYS", 90),
         record_non_2xx=bool_env("RECORD_NON_2XX", False),
+        admin_password=os.environ.get("ADMIN_PASSWORD", "") or "",
+        admin_allowed_ips=_str("ADMIN_ALLOWED_IPS", "127.0.0.1/32,::1/128"),
+        data_dir=_str("DATA_DIR", str(PROJECT_DIR / "data")),
         host=_str("PROXY_HOST", "127.0.0.1"),
         # Under IIS, httpPlatformHandler hands the port over in HTTP_PLATFORM_PORT.
         port=int(_str("HTTP_PLATFORM_PORT") or int_env("PROXY_PORT", 8787)),

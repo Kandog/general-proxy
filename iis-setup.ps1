@@ -50,14 +50,23 @@ if (Test-Path $Python) {
     Write-Warning "Python not found at $Python - create the venv and install requirements.txt yourself."
 }
 
-# 4. logs folder writable by the app pool
-$logs = Join-Path $SitePath 'logs'
-New-Item -ItemType Directory -Force $logs | Out-Null
+# 4. logs and data folders writable by the app pool (data\settings.json is
+#    written by /admin and holds keys: only the app pool and admins may read it)
+foreach ($dir in 'logs', 'data') {
+    $path = Join-Path $SitePath $dir
+    New-Item -ItemType Directory -Force $path | Out-Null
+    if ($AppPool) {
+        & icacls $path /grant "IIS AppPool\${AppPool}:(OI)(CI)M" | Out-Null
+        Write-Host "Granted IIS AppPool\$AppPool modify access to $path."
+    }
+}
 if ($AppPool) {
-    & icacls $logs /grant "IIS AppPool\${AppPool}:(OI)(CI)M" | Out-Null
-    Write-Host "Granted IIS AppPool\$AppPool modify access to $logs."
+    # data\: no inherited access (e.g. BUILTIN\Users), only SYSTEM, Administrators and the app pool.
+    $data = Join-Path $SitePath 'data'
+    & icacls $data /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "IIS AppPool\${AppPool}:(OI)(CI)M" | Out-Null
+    Write-Host "Restricted $data to SYSTEM, Administrators and the app pool."
 } else {
-    Write-Host "Pass -AppPool <name> to grant the app pool write access to $logs."
+    Write-Host 'Pass -AppPool <name> to give the app pool write access to logs and data.'
 }
 
 Write-Host ''

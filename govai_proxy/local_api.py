@@ -93,7 +93,7 @@ class LocalClient:
             log.error("[%s] %s /v1/%s - local AI request failed: %s: %s",
                       info.client_ip, request.method, path, type(exc).__name__, exc)
             return JSONResponse(status_code=502, content={"error": {
-                "message": f"Local AI server unavailable at {self.settings.local_base_url}",
+                "message": f"AI server unavailable at {self.settings.local_base_url}",
                 "type": "api_error"}})
 
         log.info("[%s] local status=%s", info.client_ip, upstream.status_code)

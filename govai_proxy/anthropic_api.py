@@ -14,7 +14,6 @@ from .common import (
     closing,
     dumps,
     estimate_tokens,
-    is_govai_model,
     log_request,
     messages_chars,
     prime,
@@ -200,14 +199,15 @@ async def count_tokens(request: Request):
         body = await request.json()
     except ValueError:
         return anthropic_error(400, "Request body must be JSON.")
-    req, _ = build_request(body, request.app.state.settings)
+    runtime = request.app.state.runtime
+    backend = runtime.route(body.get("model") if isinstance(body, dict) else None)
+    req, _ = build_request(body, backend.settings if backend else runtime.settings)
     return {"input_tokens": estimate_tokens(messages_chars(req.messages))}
 
 
 @router.post("/v1/messages")
 async def messages(request: Request):
-    settings = request.app.state.settings
-    client = request.app.state.govai
+    runtime = request.app.state.runtime
     recorder = request.app.state.recorder
     raw = await request.body()
     try:
@@ -216,13 +216,17 @@ async def messages(request: Request):
         body = None
     info = request_info(request, "messages", body)
 
-    # Routing: GovAI models are translated here; every other model goes to the
-    # local AI server's own /v1/messages untouched.
-    if not isinstance(body, dict) or not is_govai_model(info.model, settings):
-        log_request(info, body, raw, settings)
-        return await request.app.state.local.forward(request, "messages", raw, info, recorder)
-    info.route = "govai"
-    log_request(info, body, raw, settings)
+    # Routing: the endpoint that lists the model, else the default endpoint.
+    # GovAI-kind endpoints are translated here; OpenAI-compatible ones get the
+    # request on their own /v1/messages untouched.
+    backend = runtime.route(info.model if isinstance(body, dict) else None)
+    if backend is None:
+        return anthropic_error(404, f"No endpoint serves model {info.model!r} and no default endpoint is configured.")
+    info.route = backend.name
+    log_request(info, body, raw, runtime.settings)
+    if backend.kind != "govai" or not isinstance(body, dict):
+        return await backend.client.forward(request, "messages", raw, info, recorder)
+    settings, client = backend.settings, backend.client
     if not body.get("messages"):
         return anthropic_error(400, "messages: field required")
 

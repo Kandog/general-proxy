@@ -92,7 +92,7 @@ def test_local_ai_down_gives_502(client, local_ai):
     local_ai.down = True
     r = client.post("/v1/chat/completions", headers=AUTH, json={"model": "qwen3-coder", **CHAT})
     assert r.status_code == 502
-    assert "Local AI server unavailable" in r.json()["error"]["message"]
+    assert "AI server unavailable at http://127.0.0.1:8080/v1" in r.json()["error"]["message"]
 
 
 def test_govai_error_not_recorded_by_default(make_client, settings, store):

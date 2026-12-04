@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,13 +24,13 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import anthropic_api, openai_api
+from . import admin, anthropic_api, openai_api
 from .common import request_info, safe_log
 from .config import Settings, load_settings
-from .local_api import LocalClient
 from .recorder import Recorder
 from .security import SENSITIVE_HEADERS, AuthError, check_api_key, client_ip
-from .upstream import GovAIClient
+from .runtime import Runtime
+from .runtime_config import ConfigFile, RuntimeConfig, from_settings
 
 log = logging.getLogger("govai_proxy")
 
@@ -45,27 +46,46 @@ def create_app(
     transport: httpx.AsyncBaseTransport | None = None,
     local_transport: httpx.AsyncBaseTransport | None = None,
     store: Any = None,
+    config_path: str | Path | None = None,
 ) -> FastAPI:
-    settings = settings or load_settings()
-    recorder = Recorder(settings, store=store)
+    """settings: the process settings from .env. config_path: data/settings.json
+    (created from .env on first start); None keeps the runtime settings in memory
+    only, built from `settings` (tests). The transports replace the network for
+    GovAI-kind and OpenAI-kind endpoints (tests)."""
+    base = settings or load_settings()
+    config_file = ConfigFile(config_path) if config_path else None
+    cfg = config_file.load_or_seed(base) if config_file else from_settings(base)
+    transports = {"govai": transport, "openai": local_transport}
+    recorder = Recorder(cfg.apply(base), store=store)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.govai = GovAIClient(settings, transport=transport)
-        app.state.local = LocalClient(settings, transport=local_transport)
-        log_startup_state(settings)
+        app.state.runtime = Runtime(cfg.apply(base), cfg, transports)
+        log_startup_state(app.state.runtime, base)
         recorder.store()  # report a missing Oracle configuration once, at startup
         yield
-        await app.state.govai.aclose()
-        await app.state.local.aclose()
+        await app.state.runtime.aclose()
         recorder.close()
 
-    app = FastAPI(title="GovAI Proxy", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.settings = settings
+    app = FastAPI(title="GovAI Proxy", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.base_settings = base
     app.state.recorder = recorder
-    app.add_middleware(Gatekeeper, settings=settings)
+    app.state.config_path = str(config_file.path) if config_file else None
 
-    origins = settings.cors_origins.strip()
+    def apply_config(new_cfg: RuntimeConfig) -> None:
+        """Save (if there is a settings file) and switch to new runtime settings."""
+        if config_file:
+            config_file.save(new_cfg)
+        old = app.state.runtime
+        app.state.runtime = Runtime(new_cfg.apply(base), new_cfg, transports)
+        recorder.settings = app.state.runtime.settings
+        old.close_later()
+        log.info("routing now: %s", app.state.runtime.describe())
+
+    app.state.apply_config = apply_config
+    app.add_middleware(Gatekeeper, get_settings=lambda: app.state.runtime.settings)
+
+    origins = cfg.apply(base).cors_origins.strip()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"] if origins == "*" else [o.strip() for o in origins.split(",") if o.strip()],
@@ -75,6 +95,7 @@ def create_app(
 
     app.include_router(openai_api.router)
     app.include_router(anthropic_api.router)
+    app.include_router(admin.router)
 
     @app.get("/")
     @app.get("/health")
@@ -83,15 +104,20 @@ def create_app(
 
     @app.api_route("/v1", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
-    async def local_passthrough(request: Request, path: str = ""):
-        """Every /v1 path the proxy does not handle itself goes to the local AI server."""
+    async def default_passthrough(request: Request, path: str = ""):
+        """Every /v1 path the proxy does not handle itself goes to the default endpoint."""
         raw = await request.body()
         try:
             body = json.loads(raw) if raw else None
         except ValueError:
             body = None
         info = request_info(request, path, body)
-        return await request.app.state.local.forward(request, path, raw, info, recorder)
+        backend = request.app.state.runtime.default
+        if backend is None:
+            return JSONResponse(status_code=404, content={"error": {
+                "message": "No default endpoint is configured for this path.", "type": "not_found_error"}})
+        info.route = backend.name
+        return await backend.client.forward(request, path, raw, info, recorder)
 
     @app.exception_handler(404)
     async def not_found(request: Request, exc):
@@ -104,17 +130,18 @@ def create_app(
 class Gatekeeper:
     """Pure ASGI middleware (BaseHTTPMiddleware would interfere with streamed
     responses and client-disconnect handling). Sets request.state.client_ip,
-    refuses oversized bodies and /v1 requests without a valid API key."""
+    refuses oversized bodies and /v1 requests without a valid API key. Reads
+    the live settings on every request, so /admin changes apply at once."""
 
-    def __init__(self, app, settings: Settings):
+    def __init__(self, app, get_settings):
         self.app = app
-        self.settings = settings
+        self.get_settings = get_settings
         self.diagnostics_done = False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        settings = self.settings
+        settings = self.get_settings()
         request = Request(scope)
         ip = client_ip(request, settings.trusted_proxies)
         scope.setdefault("state", {})["client_ip"] = ip
@@ -145,19 +172,19 @@ class Gatekeeper:
         await self.app(scope, receive, send)
 
 
-def log_startup_state(settings: Settings) -> None:
+def log_startup_state(runtime: Runtime, base: Settings) -> None:
+    s = runtime.settings
     log.info(
-        "proxy starting | govai=%s models=%s | local=%s | api_keys=%d | usage_store=%s | "
-        "trusted_proxies=%s | prompt_preview=%d chars | record_non_2xx=%s | ssl_trust=%s%s",
-        settings.govai_base_url, ",".join(settings.models), settings.local_base_url, len(settings.api_keys),
-        "oracle" if settings.oracle_dsn else "not configured", settings.trusted_proxies,
-        settings.log_prompt_preview, settings.record_non_2xx,
-        settings.ssl_trust, f" + {settings.ssl_ca_bundle}" if settings.ssl_ca_bundle else "",
+        "proxy starting | routing: %s | api_keys=%d | usage_store=%s | trusted_proxies=%s | prompt_preview=%d chars | "
+        "record_non_2xx=%s | ssl_trust=%s%s | admin=%s",
+        runtime.describe(), len(s.api_keys), "oracle" if base.oracle_dsn else "not configured", s.trusted_proxies,
+        s.log_prompt_preview, s.record_non_2xx, s.ssl_trust, f" + {s.ssl_ca_bundle}" if s.ssl_ca_bundle else "",
+        f"on for {base.admin_allowed_ips}" if base.admin_password else "off (no ADMIN_PASSWORD)",
     )
-    if not settings.api_keys:
-        log.warning("No API_KEY (or PROXY_API_KEY) is set: every /v1 request will be refused.")
-    if not settings.govai_api_key:
-        log.warning("GOVAI_API_KEY is not set: requests for %s will fail.", ",".join(settings.models))
-    if not settings.local_base_url.rstrip("/").endswith("/v1"):
-        log.warning("AI_ENDPOINT %s does not end with /v1; local requests go to %s/chat/completions.",
-                    settings.local_base_url, settings.local_base_url)
+    if not s.api_keys:
+        log.warning("No client API key is configured: every /v1 request will be refused.")
+    for b in runtime.backends:
+        if b.kind == "govai" and not b.endpoint.api_key:
+            log.warning("Endpoint %s has no API key: requests for %s will fail.", b.name, ",".join(b.endpoint.models))
+    if runtime.default is None:
+        log.warning("No default endpoint: models no endpoint lists, and other /v1 paths, get 404.")

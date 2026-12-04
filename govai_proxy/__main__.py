@@ -9,6 +9,7 @@ import logging
 import logging.handlers
 import os
 import sys
+from pathlib import Path
 
 import uvicorn
 
@@ -51,7 +52,7 @@ def main() -> None:
     settings = load_settings()
     setup_logging(settings)
     uvicorn.run(
-        create_app(settings),
+        create_app(settings, config_path=Path(settings.data_dir) / "settings.json"),
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level,

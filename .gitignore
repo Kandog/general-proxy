@@ -5,6 +5,8 @@
 __pycache__/
 .pytest_cache/
 logs/
+# settings.json written by /admin (holds keys)
+data/
 dist/
 # The original Router proxy, kept locally as reference only (it has its own
 # git history and a .env with live credentials).

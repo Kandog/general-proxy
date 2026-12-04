@@ -46,6 +46,8 @@ class FakeGovAI:
         self.requests: list[dict[str, Any]] = []
         self.stream_format = "sse"  # or "json" (ignore stream flag)
         self.chunk_size = 7
+        self.timeout_models: set[str] = set()
+        self.context_error = False
 
     def reply(self, *texts: str) -> None:
         self.replies.extend(texts)
@@ -64,6 +66,14 @@ class FakeGovAI:
         problems = validate(body)
         if problems:
             return httpx.Response(422, json={"error": {"messages": problems}})
+        if body.get("model") in self.timeout_models:
+            # What GovAI's gateway sends after ~30 s without a byte from the model.
+            return httpx.Response(504, headers={"content-type": "text/html"},
+                                  text="<!DOCTYPE html><html><head><title>govai.site | 504: Gateway time-out</title></head><body>...</body></html>")
+        if self.context_error:
+            # GovAI's web-app error page, as returned for a prompt beyond the model's context window.
+            return httpx.Response(500, headers={"content-type": "text/html"},
+                                  text='<!DOCTYPE html>\n<html lang="en" class="h-full"><head><title>Server Error | GovAI</title></head><body>...</body></html>')
         text = self.replies.pop(0) if self.replies else "Hello from GovAI."
         if body.get("stream") and self.stream_format == "sse":
             lines = []

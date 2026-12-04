@@ -4,7 +4,6 @@ that CA is trusted - verification is never switched off."""
 
 import asyncio
 import datetime
-import socket
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer

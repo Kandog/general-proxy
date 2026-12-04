@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -59,6 +60,12 @@ class StreamStats:
     status: int = 200
     finish_reason: str | None = None
     usage: dict[str, int] | None = None
+    model: str | None = None  # the model that answered (differs after a timeout fallback)
+
+
+# GovAI's gateway (and Cloudflare in front of it) answers these when the model
+# sends nothing for about 30 seconds.
+TIMEOUT_STATUSES = {504, 524}
 
 
 @dataclass
@@ -179,6 +186,41 @@ def _error_message(body: Any, fallback: str) -> str:
     return fallback
 
 
+def _html_title(text: str) -> str | None:
+    """The <title> of an HTML error page (GovAI answers some errors with its web
+    app's HTML page rather than JSON), or None when the text is not HTML."""
+    if "<html" not in text[:2000].lower() and "<!doctype html" not in text[:200].lower():
+        return None
+    m = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    return " ".join(m.group(1).split()) if m else "HTML error page"
+
+
+def upstream_error(status: int, body_text: str, payload: dict[str, Any], started: float) -> "UpstreamError":
+    """An UpstreamError with a message a person (or an agent) can act on."""
+    model = payload.get("model")
+    chars = sum(len(m.get("content", "")) for m in payload.get("messages", []))
+    elapsed = time.monotonic() - started
+    title = _html_title(body_text)
+    body = _parse_json(body_text) if title is None else body_text
+    detail = title or _error_message(body, f"GovAI returned HTTP {status}")
+    if status in TIMEOUT_STATUSES or "time-out" in detail.lower() or "timeout" in detail.lower():
+        message = (
+            f"GovAI timed out (HTTP {status} after {elapsed:.0f}s): GovAI's gateway closes a request that sends "
+            f"nothing for about 30 seconds, and {model} took longer than that before writing its first word "
+            f"({chars:,} characters of input). Send less, or use a faster non-reasoning model such as gpt-4.1 "
+            f"for large inputs."
+        )
+    elif status >= 500 and title is not None:
+        message = (
+            f"GovAI failed with HTTP {status} '{title}' ({chars:,} characters sent to {model}). This usually "
+            f"means the input is larger than the model's context window: send less, or use a model with a "
+            f"larger window such as gpt-4.1."
+        )
+    else:
+        message = detail
+    return UpstreamError(status, message, body)
+
+
 def _parse_json(text: str) -> Any:
     try:
         return json.loads(text)
@@ -295,36 +337,55 @@ class GovAIClient:
         if self.settings.log_bodies and text:
             log.info("<- GovAI reply:\n%s", _clip(text))
 
-    async def complete(self, req: ChatRequest, token: str) -> Completion:
-        payload = req.payload(stream=False)
-        self._log_request(payload)
-        started = time.monotonic()
-        try:
-            resp = await self._client.post("/chat/completions", json=payload, headers=self._headers(token, False))
-        except httpx.HTTPError as exc:
-            self._log_reply(started, "", None, None, f"failed ({exc.__class__.__name__})")
-            raise UpstreamError(502, f"Could not reach GovAI: {exc}") from exc
-        text = resp.text
-        if resp.status_code >= 400:
-            body = _parse_json(text)
-            message = _error_message(body, f"GovAI returned HTTP {resp.status_code}")
-            self._log_reply(started, "", None, None, f"HTTP {resp.status_code}: {message[:300]}")
-            raise UpstreamError(resp.status_code, message, body)
-        if text.lstrip().startswith("data:"):
-            result = _parse_sse_body(text)
-        else:
-            result = _completion_from_obj(_parse_json(text))
-        self._log_reply(started, result.text, result.finish_reason, result.usage)
-        return result
+    async def complete(self, req: ChatRequest, token: str, stats: "StreamStats | None" = None) -> Completion:
+        """The whole reply as one Completion.
+
+        Built on stream(): with UPSTREAM_STREAM on (the default) the request is
+        streamed from GovAI even though the client wants one JSON reply. GovAI's
+        gateway drops a request that sends no bytes for about 30 seconds, so a
+        non-streamed request fails whenever the whole answer takes longer than
+        that; streamed, only the first token has to arrive in time.
+        """
+        out = Completion()
+        async for d in self.stream(req, token, stats):
+            out.text += d.text
+            out.finish_reason = d.finish_reason or out.finish_reason
+            out.usage = d.usage or out.usage
+        return out
 
     async def stream(self, req: ChatRequest, token: str, stats: "StreamStats | None" = None) -> AsyncIterator[Delta]:
         """Yields deltas from GovAI; logs a one-line summary when the stream
         ends, fails, or is closed early (client disconnected). If `stats` is
-        given it is filled in when the stream ends, for usage recording."""
+        given it is filled in when the stream ends, for usage recording.
+
+        If GOVAI_TIMEOUT_FALLBACK_MODEL is set and GovAI times out before
+        sending anything (HTTP 504/524), the request is retried once with that
+        model; stats.model says which model actually answered."""
         stats = stats if stats is not None else StreamStats()
+        fallback = self.settings.timeout_fallback_model
+        models = [req.model] + ([fallback] if fallback and fallback != req.model else [])
+        for i, model in enumerate(models):
+            attempt = req if model == req.model else ChatRequest(model, req.messages, dict(req.params))
+            yielded = False
+            try:
+                async for delta in self._stream_once(attempt, token, stats):
+                    yielded = True
+                    yield delta
+                stats.model = model
+                return
+            except UpstreamError as exc:
+                if not yielded and exc.status in TIMEOUT_STATUSES and i + 1 < len(models):
+                    log.warning("GovAI model %s timed out before replying (HTTP %s); retrying with %s "
+                                "(GOVAI_TIMEOUT_FALLBACK_MODEL)", model, exc.status, models[i + 1])
+                    stats.status = 200
+                    continue
+                stats.model = model
+                raise
+
+    async def _stream_once(self, req: ChatRequest, token: str, stats: "StreamStats") -> AsyncIterator[Delta]:
         if not self.settings.upstream_stream:
             try:
-                result = await self.complete(req, token)
+                result = await self._complete_once(req, token)
             except UpstreamError as exc:
                 stats.status = exc.status
                 raise
@@ -335,7 +396,7 @@ class GovAIClient:
         self._log_request(payload)
         started = time.monotonic()
         text, finish, usage, outcome = "", None, None, "cancelled (client disconnected)"
-        raw = self._stream_raw(payload, token)
+        raw = self._stream_raw(payload, token, started)
         try:
             async for delta in raw:
                 text += delta.text
@@ -354,16 +415,36 @@ class GovAIClient:
             stats.finish_reason, stats.usage = finish, usage
             self._log_reply(started, text, finish, usage, outcome)
 
-    async def _stream_raw(self, payload: dict[str, Any], token: str) -> AsyncIterator[Delta]:
+    async def _complete_once(self, req: ChatRequest, token: str) -> Completion:
+        """One non-streamed request (only used with UPSTREAM_STREAM=false)."""
+        payload = req.payload(stream=False)
+        self._log_request(payload)
+        started = time.monotonic()
+        try:
+            resp = await self._client.post("/chat/completions", json=payload, headers=self._headers(token, False))
+        except httpx.HTTPError as exc:
+            self._log_reply(started, "", None, None, f"failed ({exc.__class__.__name__})")
+            raise UpstreamError(502, f"Could not reach GovAI: {exc}") from exc
+        text = resp.text
+        if resp.status_code >= 400:
+            err = upstream_error(resp.status_code, text, payload, started)
+            self._log_reply(started, "", None, None, f"HTTP {err.status}: {err.message[:300]}")
+            raise err
+        if text.lstrip().startswith("data:"):
+            result = _parse_sse_body(text)
+        else:
+            result = _completion_from_obj(_parse_json(text))
+        self._log_reply(started, result.text, result.finish_reason, result.usage)
+        return result
+
+    async def _stream_raw(self, payload: dict[str, Any], token: str, started: float) -> AsyncIterator[Delta]:
         try:
             async with self._client.stream(
                 "POST", "/chat/completions", json=payload, headers=self._headers(token, True)
             ) as resp:
                 if resp.status_code >= 400:
-                    body = _parse_json((await resp.aread()).decode("utf-8", "replace"))
-                    raise UpstreamError(
-                        resp.status_code, _error_message(body, f"GovAI returned HTTP {resp.status_code}"), body
-                    )
+                    raise upstream_error(resp.status_code, (await resp.aread()).decode("utf-8", "replace"),
+                                         payload, started)
                 ctype = resp.headers.get("content-type", "")
                 if "event-stream" not in ctype:
                     # Not SSE: could still be SSE without the header, JSON, or plain text.

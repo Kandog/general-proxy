@@ -59,7 +59,8 @@ def test_content_arrays_are_flattened_and_params_sanitized(client, govai):
     assert sent["stop"] == "END"
     assert sent["max_completion_tokens"] == 16384
     assert r.json()["choices"][0]["message"]["content"] == "Hello from GovAI."
-    assert r.json()["usage"]["prompt_tokens"] == 11
+    assert sent["stream"] is True  # streamed from GovAI even for a non-streamed client request
+    assert r.json()["usage"]["prompt_tokens"] > 0  # estimated: GovAI's streams carry no usage
 
 
 def test_non_govai_model_goes_to_local_ai(client, govai, local_ai):

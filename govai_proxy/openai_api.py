@@ -221,7 +221,8 @@ async def chat_completions(request: Request):
 
     if not body.get("stream"):
         try:
-            result = await client.complete(req, token)
+            stats = StreamStats()
+            result = await client.complete(req, token, stats)
         except UpstreamError as exc:
             return failed(exc)
         text, calls = parse_tool_calls(result.text) if tools_on else (result.text, [])
@@ -229,7 +230,7 @@ async def chat_completions(request: Request):
         if calls:
             message["tool_calls"] = tool_calls_json(calls)
         finish = "tool_calls" if calls else (result.finish_reason or "stop")
-        recorder.record(info, status=200, model=info.model, usage=result.usage, finish_reason=finish, streamed=False)
+        recorder.record(info, status=200, model=stats.model or info.model, usage=result.usage, finish_reason=finish, streamed=False)
         return {
             "id": completion_id,
             "object": "chat.completion",
@@ -312,7 +313,7 @@ async def chat_completions(request: Request):
 
     def done() -> None:
         finish = "tool_calls" if tool_calls_made else stats.finish_reason
-        recorder.record(info, status=stats.status, model=info.model, usage=stats.usage, finish_reason=finish, streamed=True)
+        recorder.record(info, status=stats.status, model=stats.model or info.model, usage=stats.usage, finish_reason=finish, streamed=True)
 
     return StreamingResponse(
         closing(events(), gen, on_close=done),

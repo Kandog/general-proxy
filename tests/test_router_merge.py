@@ -28,8 +28,8 @@ def test_govai_model_goes_to_govai_and_is_recorded(client, govai, local_ai, stor
     row = store.rows[-1]
     assert row["client_ip"] == "10.20.30.40"
     assert row["model"] == "gpt-4o" and row["endpoint"] == "chat/completions" and row["status"] == 200
-    assert row["usage"] == {"prompt_tokens": 11, "completion_tokens": 5}
-    assert row["streamed"] is False
+    assert row["usage"] is None  # streamed from GovAI, which reports no usage on streams
+    assert row["streamed"] is False  # the client asked for one JSON reply
 
 
 def test_govai_stream_is_recorded_when_it_ends(client, govai, store):

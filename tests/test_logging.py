@@ -20,9 +20,11 @@ def test_stream_logs_summary_when_done(client, govai, caplog):
     assert lines[0].startswith("<- GovAI ok in ") and "chars=20 finish=stop" in lines[0]
 
 
-def test_non_stream_logs_tokens(client, govai, caplog):
+def test_non_stream_logs_tokens(make_client, settings, govai, caplog):
+    # GovAI reports token counts only on non-streamed replies (UPSTREAM_STREAM=false).
+    settings.upstream_stream = False
     caplog.set_level(logging.INFO, logger="govai_proxy")
-    client.post("/v1/chat/completions", headers=AUTH, json=BODY)
+    make_client().post("/v1/chat/completions", headers=AUTH, json=BODY)
     assert "tokens=11+5" in reply_lines(caplog)[0]
 
 

@@ -216,6 +216,31 @@ openai.OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<PROXY_API_KEY>")
 anthropic.Anthropic(base_url="http://127.0.0.1:8787", api_key="<PROXY_API_KEY>")
 ```
 
+## GovAI time and size limits
+
+Measured against GovAI on 2026-12-04:
+
+- **About 30 seconds to the first byte.** GovAI's gateway closes a request that sends nothing for
+  about 30 s and returns HTTP 504 (`govai.site | 504: Gateway time-out`). gpt-5 and gpt-5-mini
+  "think" before they write. At 20,000 characters of input their first token took 24 to 30+ seconds,
+  and at 80,000 characters always over 30. So **gpt-5 fails on large inputs such as code analysis**.
+  `reasoning_effort` is accepted but made no reliable difference.
+- **gpt-4.1 is fast on big inputs:** its first token came in 1 to 4 s, and 600,000 characters
+  were answered in about 10 s. gpt-4o is just as fast, but 600,000 characters is over its
+  context window.
+- **Over a model's context window:** GovAI answers HTTP 500 with its HTML "Server Error" page.
+
+What the proxy does about it:
+
+- It streams from GovAI for every request (`UPSTREAM_STREAM=true`), so only the first token has to
+  arrive within 30 s, not the whole answer.
+- It turns GovAI's HTML error pages into one sentence that says what happened and what to do.
+- With `GOVAI_TIMEOUT_FALLBACK_MODEL=gpt-4.1`, a request that times out before any output is
+  retried once with gpt-4.1. The client still gets an answer (about 30 s later), and the usage row
+  records the model that actually answered.
+
+For code analysis, choose gpt-4.1 directly (add it to `GOVAI_MODELS`); that avoids the 30 s wait.
+
 ## Limitations
 These apply to GovAI models. Local models are passed through unchanged.
 - **Tool calling is emulated through the prompt.** It works well with strong models (GPT-4o class

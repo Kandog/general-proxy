@@ -242,11 +242,12 @@ async def messages(request: Request):
 
     if not body.get("stream"):
         try:
-            result = await client.complete(req, token)
+            stats = StreamStats()
+            result = await client.complete(req, token, stats)
         except UpstreamError as exc:
             return failed(exc)
         text, calls = parse_tool_calls(result.text, "toolu_") if tools_on else (result.text, [])
-        recorder.record(info, status=200, model=info.model, usage=result.usage,
+        recorder.record(info, status=200, model=stats.model or info.model, usage=result.usage,
                         finish_reason=stop_reason(calls, result.finish_reason), streamed=False)
         content: list[dict[str, Any]] = []
         if text or not calls:
@@ -368,7 +369,7 @@ async def messages(request: Request):
 
     def done() -> None:
         reason = final_reason[-1] if final_reason else stats.finish_reason
-        recorder.record(info, status=stats.status, model=info.model, usage=stats.usage, finish_reason=reason, streamed=True)
+        recorder.record(info, status=stats.status, model=stats.model or info.model, usage=stats.usage, finish_reason=reason, streamed=True)
 
     return StreamingResponse(
         closing(events(), gen, on_close=done),

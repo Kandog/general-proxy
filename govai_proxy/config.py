@@ -63,8 +63,13 @@ class Settings:
     default_model: str = "gpt-5"
     # Cap on max_completion_tokens sent to GovAI (0 = no cap).
     max_tokens_cap: int = 16384
-    # Ask GovAI to stream when the client streams (false: fetch whole reply, then stream it).
+    # Stream from GovAI for every request, also when the client wants one JSON
+    # reply (assembled here). GovAI's gateway drops requests that send nothing
+    # for ~30 s; streamed, only the first token must arrive in that time.
     upstream_stream: bool = True
+    # Model to retry with when a GovAI model times out before sending anything
+    # (e.g. gpt-5 on a large prompt). Empty: no retry.
+    timeout_fallback_model: str = ""
     # Text put at the start of the system prompt of every GovAI request.
     system_prefix: str = ""
     request_timeout: float = 600.0
@@ -150,6 +155,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = DEFAULT_ENV_FILE) ->
         default_model=_str("GOVAI_DEFAULT_MODEL", models[0]),
         max_tokens_cap=int_env("MAX_TOKENS_CAP", 16384),
         upstream_stream=bool_env("UPSTREAM_STREAM", True),
+        timeout_fallback_model=_str("GOVAI_TIMEOUT_FALLBACK_MODEL"),
         # A literal "\n" in the .env value becomes a line break.
         system_prefix=_str("SYSTEM_PREFIX").replace("\\n", "\n"),
         request_timeout=float(_str("REQUEST_TIMEOUT", "600")),

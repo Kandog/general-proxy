@@ -254,30 +254,51 @@ openai.OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<PROXY_API_KEY>")
 anthropic.Anthropic(base_url="http://127.0.0.1:8787", api_key="<PROXY_API_KEY>")
 ```
 
-## GovAI time and size limits
+## GovAI models, time and size limits
 
-Measured against GovAI on 2026-12-04:
+GovAI passes requests to OpenAI's API, so it accepts the OpenAI chat models that are still current.
+On 2026-12-05 these model names worked:
+
+| Model | First token at 20k / 80k chars | 300k / 600k chars | 1.2M chars | Verdict |
+|---|---|---|---|---|
+| **gpt-5.2** | 1.2 s / 1.2 s | OK in 7 s / OK in 7 s | too large (500) | **Best default**: newest, fast, up to ~600k chars |
+| **gpt-5.1** | 0.9 s / 1.1 s | OK in 8 s / OK in 9 s | too large (500) | Same as gpt-5.2 |
+| **gpt-4.1** | 1.0 s / 1.4 s | OK / OK in 10 s | **OK in 11 s** | **Largest inputs** (whole codebases) |
+| gpt-4.1-mini | 0.8 s / 1.1 s | OK in 16 s / OK in 16 s | not tested | Cheaper gpt-4.1 |
+| gpt-4o | 0.8 s / 1.0 s | OK in 5 s / too large | - | Fast; smaller context |
+| gpt-4o-mini | 1.0 s / 1.4 s | OK in 9 s / too large | - | Fast; smaller context |
+| **o3** | 10.4 s / 9.9 s | OK in 11 s / OK in 16 s (12 s first token) | too large (500) | Reasoning model that fits the 30 s limit |
+| gpt-5-nano | 17.7 s / 21.3 s | not tested | - | Close to the limit |
+| gpt-5 | **timeout** / 17.3 s | not tested | - | **Unreliable**: 24-30+ s to the first token |
+| gpt-5-mini | **timeout** / **timeout** | not tested | - | **Unusable** for anything large |
+
+Not available: o3-mini, o4-mini, o1, gpt-4.1-nano, gpt-4-turbo, gpt-4, gpt-3.5-turbo and the `*-chat-latest`
+and `*-codex` names (retired by OpenAI); o3-pro and gpt-5.2-pro (not chat models); o1-mini,
+gpt-5.1-mini, gpt-5.2-mini, gpt-5.3, gpt-oss and non-OpenAI models (not offered). Dated names such as
+`gpt-4o-2024-11-20` also work. Times are from single runs against the live service and vary from run
+to run, most for the gpt-5 family (`reasoning_effort` is accepted but made no reliable difference).
+
+The limits behind the table:
 
 - **About 30 seconds to the first byte.** GovAI's gateway closes a request that sends nothing for
-  about 30 s and returns HTTP 504 (`govai.site | 504: Gateway time-out`). gpt-5 and gpt-5-mini
-  "think" before they write. At 20,000 characters of input their first token took 24 to 30+ seconds,
-  and at 80,000 characters always over 30. So **gpt-5 fails on large inputs such as code analysis**.
-  `reasoning_effort` is accepted but made no reliable difference.
-- **gpt-4.1 is fast on big inputs:** its first token came in 1 to 4 s, and 600,000 characters
-  were answered in about 10 s. gpt-4o is just as fast, but 600,000 characters is over its
-  context window.
-- **Over a model's context window:** GovAI answers HTTP 500 with its HTML "Server Error" page.
+  about 30 s and returns HTTP 504 (`govai.site | 504: Gateway time-out`). Reasoning models "think"
+  before they write. gpt-5, gpt-5-mini and gpt-5-nano think for so long that large inputs time out
+  or come close. gpt-5.1 and gpt-5.2 start answering at once, and o3 in about 10 s.
+- **Over a model's context window,** GovAI answers HTTP 500 with its HTML "Server Error" page.
+  About 600k characters of code fit gpt-5.1/5.2 and o3. gpt-4.1 took 1.2 million.
 
 What the proxy does about it:
 
 - It streams from GovAI for every request (`UPSTREAM_STREAM=true`), so only the first token has to
   arrive within 30 s, not the whole answer.
 - It turns GovAI's HTML error pages into one sentence that says what happened and what to do.
-- With `GOVAI_TIMEOUT_FALLBACK_MODEL=gpt-4.1`, a request that times out before any output is
-  retried once with gpt-4.1. The client still gets an answer (about 30 s later), and the usage row
-  records the model that actually answered.
+- With `GOVAI_TIMEOUT_FALLBACK_MODEL` set (on `/admin`: "Model to retry with after a timeout"), a
+  request that times out before any output is retried once with that model. The usage row records
+  the model that actually answered. gpt-4.1 is a good choice, because it also takes the largest inputs.
 
-For code analysis, choose gpt-4.1 directly (add it to `GOVAI_MODELS`); that avoids the 30 s wait.
+**Recommendation:** list `gpt-5.2`, `gpt-4.1` and `o3` on the GovAI endpoint. Use gpt-5.2 for
+everyday and code work, gpt-4.1 for very large inputs, and o3 when you want a reasoning model.
+Avoid gpt-5 and gpt-5-mini for anything large.
 
 ## Limitations
 These apply to GovAI models. Local models are passed through unchanged.

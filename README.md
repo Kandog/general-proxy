@@ -256,27 +256,44 @@ anthropic.Anthropic(base_url="http://127.0.0.1:8787", api_key="<PROXY_API_KEY>")
 
 ## GovAI models, time and size limits
 
-GovAI passes requests to OpenAI's API, so it accepts the OpenAI chat models that are still current.
-On 2026-12-05 these model names worked:
+GovAI passes requests to OpenAI's API, so the models it accepts change whenever OpenAI adds or
+retires one: gpt-5, gpt-5-mini, gpt-5-nano and o3 worked on 2026-12-05 and were retired by
+2026-12-13. GovAI has no model list. Instead of typing model names by hand, **discover** them.
 
-| Model | First token at 20k / 80k chars | 300k / 600k chars | 1.2M chars | Verdict |
-|---|---|---|---|---|
-| **gpt-5.2** | 1.2 s / 1.2 s | OK in 7 s / OK in 7 s | too large (500) | **Best default**: newest, fast, up to ~600k chars |
-| **gpt-5.1** | 0.9 s / 1.1 s | OK in 8 s / OK in 9 s | too large (500) | Same as gpt-5.2 |
-| **gpt-4.1** | 1.0 s / 1.4 s | OK / OK in 10 s | **OK in 11 s** | **Largest inputs** (whole codebases) |
-| gpt-4.1-mini | 0.8 s / 1.1 s | OK in 16 s / OK in 16 s | not tested | Cheaper gpt-4.1 |
-| gpt-4o | 0.8 s / 1.0 s | OK in 5 s / too large | - | Fast; smaller context |
-| gpt-4o-mini | 1.0 s / 1.4 s | OK in 9 s / too large | - | Fast; smaller context |
-| **o3** | 10.4 s / 9.9 s | OK in 11 s / OK in 16 s (12 s first token) | too large (500) | Reasoning model that fits the 30 s limit |
-| gpt-5-nano | 17.7 s / 21.3 s | not tested | - | Close to the limit |
-| gpt-5 | **timeout** / 17.3 s | not tested | - | **Unreliable**: 24-30+ s to the first token |
-| gpt-5-mini | **timeout** / **timeout** | not tested | - | **Unusable** for anything large |
+### Model discovery
 
-Not available: o3-mini, o4-mini, o1, gpt-4.1-nano, gpt-4-turbo, gpt-4, gpt-3.5-turbo and the `*-chat-latest`
-and `*-codex` names (retired by OpenAI); o3-pro and gpt-5.2-pro (not chat models); o1-mini,
-gpt-5.1-mini, gpt-5.2-mini, gpt-5.3, gpt-oss and non-OpenAI models (not offered). Dated names such as
-`gpt-4o-2024-11-20` also work. Times are from single runs against the live service and vary from run
-to run, most for the gpt-5 family (`reasoning_effort` is accepted but made no reliable difference).
+- **On `/admin`:** every GovAI endpoint has a *Model discovery* area.
+  - *Discover models* sends one tiny request per name in *Model names to try*. This is cheap. The
+    answer for each name is: available (with the exact version), retired by OpenAI, not a chat
+    model, or not offered to GovAI.
+  - *Discover + check large input* also sends each available model a code-review prompt of the size
+    you choose (600,000 characters by default), and times the first token against GovAI's 30 s
+    limit. This costs about size/4 input tokens per model (600,000 characters is about 150,000
+    tokens each). Reading stops at the first token, so the output isn't paid for.
+
+  The results appear as a table, and the endpoint's *Models* box is pre-filled with the models that
+  passed. Nothing changes until you review it and press *Save and apply*.
+- **On the server console:**
+  ```powershell
+  F:\APPS\.venv\Scripts\python.exe -m govai_proxy.discovery --large 600000
+  ```
+  Run it from the site folder. It uses the GovAI endpoint in `data\settings.json`, falling back to
+  `.env`. `--models a,b,c` tries other names; leave out `--large` for the cheap check only.
+
+Result on 2026-12-13 (600,000 characters of code, time to first token):
+
+| Model | Available | First token at 600k chars |
+|---|---|---|
+| **gpt-5.2** | yes | **2.2 s** |
+| **gpt-5.1** | yes | **6.9 s** |
+| **gpt-4.1-mini** | yes | **6.0 s** |
+| **gpt-4.1** | yes | **11.0 s** (also took 1.2M chars on 2026-12-05) |
+| gpt-4o, gpt-4o-mini | yes | too large (HTTP 500, over the context window) |
+| gpt-5, gpt-5-mini, gpt-5-nano, o3, o4-mini, o3-mini, o1, gpt-4.1-nano | retired by OpenAI | - |
+
+Earlier measurements (2026-12-05, before gpt-5 and o3 were retired): gpt-5 and gpt-5-mini often
+took more than 30 s to their first token and timed out (HTTP 504) on large inputs. o3 took about
+10 s, and gpt-4.1 answered 1.2 million characters.
 
 The limits behind the table:
 
@@ -296,9 +313,9 @@ What the proxy does about it:
   request that times out before any output is retried once with that model. The usage row records
   the model that actually answered. gpt-4.1 is a good choice, because it also takes the largest inputs.
 
-**Recommendation:** list `gpt-5.2`, `gpt-4.1` and `o3` on the GovAI endpoint. Use gpt-5.2 for
-everyday and code work, gpt-4.1 for very large inputs, and o3 when you want a reasoning model.
-Avoid gpt-5 and gpt-5-mini for anything large.
+**Recommendation:** run discovery now and then, and after any model error. As of 2026-12-13, list
+`gpt-5.2`, `gpt-5.1`, `gpt-4.1` and `gpt-4.1-mini`. Use gpt-5.2 by default, and gpt-4.1 for the very
+largest inputs and as the timeout fallback.
 
 ## Limitations
 These apply to GovAI models. Local models are passed through unchanged.

@@ -59,8 +59,8 @@ class Settings:
     govai_api_key: str = ""
     # Requests for these models go to GovAI; every other model goes to the
     # local AI server (local_base_url). Also listed on /v1/models.
-    models: list[str] = field(default_factory=lambda: ["gpt-5"])
-    default_model: str = "gpt-5"
+    models: list[str] = field(default_factory=lambda: ["gpt-5.2"])
+    default_model: str = "gpt-5.2"
     # Cap on max_completion_tokens sent to GovAI (0 = no cap).
     max_tokens_cap: int = 16384
     # Stream from GovAI for every request, also when the client wants one JSON
@@ -152,7 +152,7 @@ class Settings:
 def load_settings(env_file: str | os.PathLike[str] | None = DEFAULT_ENV_FILE) -> Settings:
     if env_file:
         _load_dotenv(Path(env_file))
-    models = _list("GOVAI_MODELS", ["gpt-5"])
+    models = _list("GOVAI_MODELS", ["gpt-5.2"])
     # PROXY_API_KEY first: it is the key the local launchers (claude-govai.ps1,
     # vscode-govai.ps1) hand to Claude Code; API_KEY is what Router clients use.
     keys = [k for k in (_str("PROXY_API_KEY"), _str("API_KEY")) if k]

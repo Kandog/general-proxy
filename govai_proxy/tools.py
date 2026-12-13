@@ -111,18 +111,46 @@ _FENCE_END = re.compile(r"\n?\s*```\s*$")
 _TRAILING_FENCE_OPEN = re.compile(r"```[a-zA-Z0-9_-]*\s*$")
 
 
+def _fix_escapes(text: str) -> str:
+    """Double every backslash that does not start a valid JSON escape (e.g. "\\d"
+    in a regex the model wrote without doubling it). Escapes are read in pairs,
+    left to right, so a valid "\\\\" next to an invalid "\\s" stays valid."""
+    return re.sub(r"\\(.)", lambda m: m.group(0) if m.group(1) in '"\\/bfnrtu' else "\\\\" + m.group(1),
+                  text, flags=re.S)
+
+
+def _loads_lenient(text: str) -> Any:
+    """json.loads that accepts what models commonly get wrong in tool calls.
+
+    - raw tabs and line breaks inside strings (code copied into "search" /
+      "content" arguments): strict=False allows them;
+    - backslashes that are not valid JSON escapes ("\\d", "\\s", "C:\\path"):
+      doubled, so they reach the tool as written;
+    - text after the object (a stray "}" or a sentence): ignored.
+    Raises ValueError when none of that makes it parse.
+    """
+    decoder = json.JSONDecoder(strict=False)
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("no JSON object")
+    attempts = [text[start:], _fix_escapes(text[start:])]
+    last: Exception | None = None
+    for candidate in attempts:
+        try:
+            obj, _ = decoder.raw_decode(candidate)
+            return obj
+        except ValueError as exc:
+            last = exc
+    raise ValueError(str(last))
+
+
 def _parse_call_body(body: str) -> tuple[str, dict[str, Any]] | None:
     body = _FENCE_END.sub("", _FENCE_START.sub("", body)).strip()
     obj: Any = None
     try:
-        obj = json.loads(body)
+        obj = _loads_lenient(body)
     except ValueError:
-        start, end = body.find("{"), body.rfind("}")
-        if start != -1 and end > start:
-            try:
-                obj = json.loads(body[start : end + 1])
-            except ValueError:
-                obj = None
+        obj = None
     if not isinstance(obj, dict):
         return None
     name = obj.get("name") or obj.get("tool") or obj.get("tool_name") or obj.get("function")

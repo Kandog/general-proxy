@@ -48,6 +48,10 @@ class FakeGovAI:
         self.chunk_size = 7
         self.timeout_models: set[str] = set()
         self.context_error = False
+        # Model catalogue (None = accept any name), like OpenAI behind GovAI.
+        self.known_models: set[str] | None = None
+        self.retired_models: set[str] = set()
+        self.context_chars: dict[str, int] = {}  # model -> largest prompt it takes
 
     def reply(self, *texts: str) -> None:
         self.replies.extend(texts)
@@ -66,10 +70,22 @@ class FakeGovAI:
         problems = validate(body)
         if problems:
             return httpx.Response(422, json={"error": {"messages": problems}})
-        if body.get("model") in self.timeout_models:
-            # What GovAI's gateway sends after ~30 s without a byte from the model.
+        model = body.get("model")
+        if model in self.retired_models:
+            return httpx.Response(500, json={"message": "OpenAI chat completion failed",
+                                             "details": f"The model `{model}` has been deprecated, learn more here: https://platform.openai.com/docs/deprecations"})
+        if self.known_models is not None and model not in self.known_models:
+            return httpx.Response(500, json={"message": "OpenAI chat completion failed",
+                                             "details": f"The model `{model}` does not exist or you do not have access to it."})
+        chars = sum(len(m["content"]) for m in body["messages"])
+        if model in self.context_chars and chars > self.context_chars[model]:
+            return httpx.Response(500, headers={"content-type": "text/html"},
+                                  text="<!DOCTYPE html><html><head><title>Server Error | GovAI</title></head></html>")
+        if chars > 1000 and model in self.timeout_models:
+            # What GovAI's gateway sends after ~30 s without a byte from a model that
+            # is still thinking about a large prompt (small prompts answer fine).
             return httpx.Response(504, headers={"content-type": "text/html"},
-                                  text="<!DOCTYPE html><html><head><title>govai.site | 504: Gateway time-out</title></head><body>...</body></html>")
+                                  text="<!DOCTYPE html><html><head><title>govai.site | 504: Gateway time-out</title></head></html>")
         if self.context_error:
             # GovAI's web-app error page, as returned for a prompt beyond the model's context window.
             return httpx.Response(500, headers={"content-type": "text/html"},

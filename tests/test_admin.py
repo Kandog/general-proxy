@@ -237,3 +237,73 @@ def test_settings_file_not_reachable_over_http(admin):
     for path in ("/data/settings.json", "/settings.json", "/v1/../data/settings.json"):
         r = admin.get(path, headers=AUTH)
         assert "govai-secret" not in r.text
+
+
+# ------------------------------------------------------------------ model discovery
+
+
+def setup_catalogue(govai):
+    govai.known_models = {"gpt-4o", "gpt-4o-mini", "big-ctx", "slow-thinker"}
+    govai.retired_models = {"old-model"}
+    govai.context_chars = {"gpt-4o": 50_000, "gpt-4o-mini": 50_000}
+    govai.timeout_models = {"slow-thinker"}
+
+
+def candidates(fields, idx, names):
+    return set_field(fields, f"e{idx}_opt_discovery_candidates", ", ".join(names))
+
+
+def test_discover_lists_available_models_without_saving(admin, govai):
+    setup_catalogue(govai)
+    fields = candidates(read_form(admin.get("/admin", headers=basic()).text), 0,
+                        ["gpt-4o", "big-ctx", "old-model", "nope", "slow-thinker"])
+    post(admin, fields)  # save the candidate list first
+    fields = read_form(admin.get("/admin", headers=basic()).text)
+    r = post(admin, fields + [("discover", "govai")])
+    assert r.status_code == 200
+    assert "3 model(s) passed the availability check" in r.text
+    assert "retired by OpenAI" in r.text and "not offered to GovAI" in r.text
+    # Models box pre-filled with what passed - but nothing saved yet
+    pre = dict(read_form(r.text))["e0_models"]
+    assert pre.split("\n") == ["gpt-4o", "big-ctx", "slow-thinker"]
+    assert admin.app.state.runtime.config.endpoints[0].models == ["gpt-4o", "gpt-4o-mini"]
+
+
+def test_discover_with_large_input_check(admin, govai):
+    setup_catalogue(govai)
+    fields = candidates(read_form(admin.get("/admin", headers=basic()).text), 0,
+                        ["gpt-4o", "big-ctx", "slow-thinker", "old-model"])
+    post(admin, fields)
+    fields = set_field(read_form(admin.get("/admin", headers=basic()).text), "e0_large_size", "100000")
+    r = post(admin, fields + [("discover_large", "govai")])
+    assert "1 model(s) passed the 100,000-character check" in r.text
+    assert "too large" in r.text and "timeout" in r.text
+    assert dict(read_form(r.text))["e0_models"] == "big-ctx"
+    # the large prompt really was large, and streamed
+    big = [q for q in govai.requests if sum(len(m["content"]) for m in q["messages"]) > 90_000]
+    assert {q["model"] for q in big} == {"gpt-4o", "big-ctx", "slow-thinker"} and all(q["stream"] for q in big)
+    # then saving uses the pre-filled list
+    r = post(admin, read_form(r.text))
+    assert "endpoint govai.models" in r.text
+    assert admin.app.state.runtime.config.endpoints[0].models == ["big-ctx"]
+
+
+def test_discover_needs_form_token(admin, govai):
+    fields = set_field(read_form(admin.get("/admin", headers=basic()).text), "token", "forged")
+    r = post(admin, fields + [("discover", "govai")])
+    assert "Nothing was saved" in r.text and govai.requests == []
+
+
+def test_discovery_command_line(settings, govai, tmp_path, capsys, monkeypatch):
+    """python -m govai_proxy.discovery, against the fake GovAI."""
+    import govai_proxy.discovery as d
+
+    setup_catalogue(govai)
+    real = d._client
+    monkeypatch.setattr(d, "_client", lambda base, trust, ca, rt, transport=None: real(base, trust, ca, rt, govai.transport()))
+    monkeypatch.setattr("govai_proxy.config.load_settings", lambda *a, **k: settings)
+    settings.data_dir = str(tmp_path)
+    assert d.main(["--models", "gpt-4o,big-ctx,old-model", "--large", "100000"]) == 0
+    out = capsys.readouterr().out
+    assert "Available: gpt-4o, big-ctx" in out
+    assert "First token within the limit at 100,000 characters: big-ctx" in out

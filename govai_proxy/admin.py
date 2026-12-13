@@ -40,6 +40,7 @@ from .runtime_config import (
     validate,
 )
 from .security import first_ip
+from .discovery import check_available, check_large_input
 from .tls import ssl_context
 
 log = logging.getLogger("govai_proxy")
@@ -68,6 +69,7 @@ LABELS = {
     "key_prefix": "Key prefix",
     "connect_timeout": "Connect timeout (s)",
     "read_timeout": "Read timeout (s)",
+    "discovery_candidates": "Model names to try (Discover models)",
 }
 HELP = {
     "cors_origins": "Comma separated, or *. Takes effect after the app pool is recycled.",
@@ -75,6 +77,7 @@ HELP = {
     "ssl_trust": "system = Windows certificate store (needed behind HTTPS inspection); certifi = Python's list.",
     "upstream_stream": "Recommended for GovAI: its gateway drops requests that send nothing for about 30 s.",
     "key_prefix": "Normally 'Bearer ' with the trailing space.",
+    "discovery_candidates": "Comma separated. GovAI has no model list, so discovery tries these names.",
 }
 
 
@@ -316,6 +319,10 @@ async def admin_save(request: Request):
         log.info("[%s] admin: tested endpoint %s: %s", ip, test_name, result[:200])
         return _render(request, current, notice=f"Test of '{test_name}' (saved settings): {result}")
 
+    disc_name = (form.get("discover") or form.get("discover_large") or [""])[0]
+    if disc_name:
+        return await _discover(request, ip, form, current, disc_name, large="discover_large" in form)
+
     new, errors = config_from_form(form, current)
     errors += validate(new)
     if errors:
@@ -330,6 +337,62 @@ async def admin_save(request: Request):
     if "general.cors_origins" in changes:
         notice += ". CORS takes effect after the app pool is recycled."
     return _render(request, request.app.state.runtime.config, notice=notice)
+
+
+async def _discover(request: Request, ip: str, form: dict[str, list[str]], current: RuntimeConfig,
+                    name: str, large: bool) -> HTMLResponse:
+    """Run model discovery on a saved GovAI endpoint and show the results, with
+    the endpoint's Models box pre-filled (not saved) with the models that passed."""
+    idx, ep = next(((str(i), e) for i, e in enumerate(current.endpoints) if e.name == name), (None, None))
+    if ep is None or ep.kind != "govai":
+        return _render(request, current, errors=["Discovery works on a saved GovAI endpoint."], status=400)
+    s = request.app.state.runtime.settings
+    candidates = [m.strip() for m in str(ep.option("discovery_candidates")).replace("\n", ",").split(",") if m.strip()]
+    transport = getattr(request.app.state, "discovery_transport", None)  # tests
+    avail = await check_available(ep.base_url, ep.api_key, candidates, ssl_trust=s.ssl_trust, ca_bundle=s.ssl_ca_bundle,
+                                  transport=transport)
+    passed = [r.model for r in avail if r.passed]
+    size = 0
+    big = []
+    if large and passed:
+        size = max(1000, min(_int((form.get(f"e{idx}_large_size") or ["600000"])[0], "Size", []) or 600000, 2_000_000))
+        big = await check_large_input(ep.base_url, ep.api_key, passed, size, ssl_trust=s.ssl_trust,
+                                      ca_bundle=s.ssl_ca_bundle, transport=transport)
+        passed = [r.model for r in big if r.passed]
+    log.info("[%s] admin: model discovery on %s%s: passed %s", ip, name,
+             f" (large input {size:,} chars)" if size else "", ", ".join(passed) or "none")
+    view = copy.deepcopy(current)
+    for e in view.endpoints:
+        if e.name == name and passed:
+            e.models = passed
+    note = (f"Discovery on '{name}': {len(passed)} model(s) passed"
+            + (f" the {size:,}-character check" if size else " the availability check")
+            + (". The Models box below now lists them - review it, then press Save and apply to use them."
+               if passed else ". The Models box is unchanged."))
+    return _render(request, view, notice=note, discovery={name: (avail, big, size)})
+
+
+def _results_table(avail, big, size) -> str:
+    by_model = {r.model: r for r in big}
+    head = "<th>Model</th><th>Available</th><th>Version</th>"
+    if size:
+        head += f"<th>First token at {size:,} chars</th>"
+    rows = []
+    for r in avail:
+        cells = [f"<td><code>{_e(r.model)}</code></td>",
+                 f'<td class="{"good" if r.passed else "bad"}">{_e("yes" if r.passed else r.status)}'
+                 f'{"" if r.passed else f" <span class=muted>({_e(r.detail)})</span>"}</td>',
+                 f"<td class=muted>{_e(r.reported)}</td>"]
+        if size:
+            b = by_model.get(r.model)
+            if b is None:
+                cells.append("<td class=muted>-</td>")
+            elif b.passed:
+                cells.append(f'<td class="good">{b.seconds:.1f} s</td>')
+            else:
+                cells.append(f'<td class="bad">{_e(b.status)} <span class=muted>({_e(b.detail)})</span></td>')
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    return f'<table class="results"><tr>{head}</tr>{"".join(rows)}</table>'
 
 
 # ------------------------------------------------------------------ page
@@ -351,7 +414,7 @@ def _field(name: str, label: str, value: Any, typ: type, help_text: str = "") ->
     return f'<div><label>{_e(label)}<input type="{kind}" name="{name}" value="{_e(value)}"></label>{hint}</div>'
 
 
-def _endpoint_block(idx: str, ep: Endpoint | None, default_idx: str) -> str:
+def _endpoint_block(idx: str, ep: Endpoint | None, default_idx: str, discovery=None) -> str:
     new = ep is None
     ep = ep or Endpoint(name="", kind="openai", base_url="", enabled=True)
     title = "Add an endpoint" if new else f"{_e(ep.name)} <span class=kind>{_e(ep.kind)}</span>"
@@ -366,6 +429,22 @@ def _endpoint_block(idx: str, ep: Endpoint | None, default_idx: str) -> str:
     actions = "" if new else (
         f'<label class="check"><input type="checkbox" name="e{idx}_delete" value="1"> Delete this endpoint</label>'
         f'<button type="submit" name="test" value="{_e(ep.name)}" class="secondary">Test connection</button>')
+    disc = ""
+    if not new and ep.kind == "govai":
+        results = _results_table(*discovery) if discovery else ""
+        disc = f"""
+  <div class="disc"><strong>Model discovery</strong>
+    <div class="hint">GovAI has no model list. <em>Discover models</em> sends one tiny request per name below (cheap).
+    <em>Also check large input</em> then sends each available model a code-review prompt of the size given and
+    times the first token against GovAI's ~30 s limit. That costs about size/4 input tokens per model
+    (600,000 characters is about 150,000 tokens each), and takes up to a few minutes.</div>
+    <div class="actions">
+      <button type="submit" name="discover" value="{_e(ep.name)}" class="secondary">Discover models</button>
+      <label>Large input (characters)<input type="number" name="e{idx}_large_size" value="600000" style="width:10em"></label>
+      <button type="submit" name="discover_large" value="{_e(ep.name)}" class="secondary">Discover + check large input</button>
+    </div>
+    {results}
+  </div>"""
     return f"""
 <fieldset class="ep">
   <legend>{title}</legend>
@@ -384,13 +463,13 @@ def _endpoint_block(idx: str, ep: Endpoint | None, default_idx: str) -> str:
     <label class="check"><input type="radio" name="default_endpoint" value="{idx}"{" checked" if (not new and idx == default_idx) else ""}>
       Default: takes unlisted models and other /v1 paths (OpenAI-compatible only)</label>
   </div>
-  <div class="grid">{opts}</div>
+  <div class="grid">{opts}</div>{disc}
   <div class="actions">{actions}</div>
 </fieldset>"""
 
 
 def _render(request: Request, cfg: RuntimeConfig, errors: list[str] | None = None, notice: str = "",
-            status: int = 200) -> HTMLResponse:
+            status: int = 200, discovery: dict | None = None) -> HTMLResponse:
     cfg = copy.deepcopy(cfg)
     g = cfg.general
     keys = "".join(
@@ -404,7 +483,8 @@ def _render(request: Request, cfg: RuntimeConfig, errors: list[str] | None = Non
                     + "".join(f'<option value="{v}"{" selected" if v == trust else ""}>{v}</option>' for v in ("system", "certifi"))
                     + f'</select></label><div class="hint">{_e(HELP["ssl_trust"])}</div></div>')
     default_idx = next((str(i) for i, e in enumerate(cfg.endpoints) if e.default), "")
-    eps = "".join(_endpoint_block(str(i), e, default_idx) for i, e in enumerate(cfg.endpoints))
+    eps = "".join(_endpoint_block(str(i), e, default_idx, (discovery or {}).get(e.name))
+                  for i, e in enumerate(cfg.endpoints))
     eps += _endpoint_block("new", None, default_idx)
     msgs = "".join(f'<div class="err">{_e(m)}</div>' for m in errors or [])
     if notice:
@@ -433,6 +513,11 @@ button.secondary {{ background: transparent; color: var(--accent); }}
 .err {{ background: #dc262622; border-left: 3px solid #dc2626; padding: 8px 12px; margin: 6px 0; }}
 .ok {{ background: #16a34a22; border-left: 3px solid #16a34a; padding: 8px 12px; margin: 6px 0; }}
 .save {{ position: sticky; bottom: 0; padding: 12px 0; background: Canvas; border-top: 1px solid var(--b); }}
+.disc {{ border-top: 1px dashed var(--b); margin-top: 10px; padding-top: 8px; }}
+.disc .actions label {{ display: inline-block; }}
+table.results {{ border-collapse: collapse; margin-top: 8px; font-size: 13px; }}
+table.results td, table.results th {{ border-bottom: 1px solid var(--b); padding: 4px 10px 4px 0; text-align: left; vertical-align: top; }}
+td.good {{ color: #16a34a; }} td.bad {{ color: #dc2626; }}
 @media (max-width: 700px) {{ .grid {{ grid-template-columns: 1fr; }} }}
 </style></head><body>
 <h1>Proxy settings</h1>

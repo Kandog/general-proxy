@@ -60,3 +60,35 @@ def test_stream_filter_keeps_code_fences():
     shown, calls = run_filter(["Here:\n```py", "thon\nprint(1)\n```\n"])
     assert shown == "Here:\n```python\nprint(1)\n```\n"
     assert calls == []
+
+
+# What GovAI's models actually send in tool calls (seen with a coding agent).
+
+def test_raw_tabs_and_newlines_inside_strings():
+    text = ('I will edit the script now.\n<tool_call> {"name": "replace_in_file", "arguments": '
+            '{"path": "a.py", "search": "\t    x = 1\n    y = 2", "replace": "z = 3"}} </tool_call>')
+    visible, calls = parse_tool_calls(text)
+    assert visible == "I will edit the script now."
+    assert calls[0].arguments == {"path": "a.py", "search": "\t    x = 1\n    y = 2", "replace": "z = 3"}
+
+
+def test_invalid_backslash_escapes_are_kept_literally():
+    _, calls = parse_tool_calls('<tool_call>{"name": "search_files", "arguments": {"regex": "\\d+\\s*C:\\temp"}}</tool_call>')
+    # \d and \s were not valid JSON escapes: kept as written. \t WAS valid JSON (a tab).
+    assert calls[0].arguments == {"regex": "\\d+\\s*C:\temp"}
+
+
+def test_valid_and_invalid_escapes_mixed():
+    _, calls = parse_tool_calls('<tool_call>{"name": "x", "arguments": {"a": "\\\\d and \\s"}}</tool_call>')
+    assert calls[0].arguments == {"a": "\\d and \\s"}
+
+
+def test_trailing_text_after_object():
+    _, calls = parse_tool_calls('<tool_call>{"name": "ls", "arguments": {}}} extra</tool_call>')
+    assert calls[0].name == "ls"
+
+
+def test_streamed_tool_call_with_raw_tabs():
+    full = 'Editing.<tool_call>{"name": "w", "arguments": {"content": "\tindented\n"}}</tool_call>'
+    shown, calls = run_filter([full[i : i + 4] for i in range(0, len(full), 4)])
+    assert shown == "Editing." and calls[0].arguments == {"content": "\tindented\n"}

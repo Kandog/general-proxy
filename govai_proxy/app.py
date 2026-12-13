@@ -83,6 +83,7 @@ def create_app(
         log.info("routing now: %s", app.state.runtime.describe())
 
     app.state.apply_config = apply_config
+    app.state.discovery_transport = transport  # tests: discovery talks to the fake GovAI
     app.add_middleware(Gatekeeper, get_settings=lambda: app.state.runtime.settings)
 
     origins = cfg.apply(base).cors_origins.strip()

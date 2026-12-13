@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .discovery import DEFAULT_CANDIDATES
 
 log = logging.getLogger("govai_proxy")
 
@@ -58,6 +59,7 @@ GOVAI_OPTIONS: dict[str, tuple[type, Any]] = {
     "system_prefix": (str, ""),
     "request_timeout": (int, 600),
     "timeout_fallback_model": (str, ""),
+    "discovery_candidates": (str, ", ".join(DEFAULT_CANDIDATES)),
 }
 OPENAI_OPTIONS: dict[str, tuple[type, Any]] = {
     "key_header": (str, "Authorization"),

@@ -111,6 +111,9 @@ class Settings:
     usage_retention_days: int = 90
     # Also record upstream error responses (4xx/5xx) as usage rows.
     record_non_2xx: bool = False
+    # While Oracle is unreachable, rows wait in DATA_DIR/usage-pending.jsonl
+    # (sent to Oracle when it is back); the file stops growing at this size.
+    usage_pending_max_mb: int = 100
 
     # -------------------------------------------------------------- admin
     # /admin password (any user name). Empty: the admin page is switched off.
@@ -190,6 +193,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = DEFAULT_ENV_FILE) ->
         oracle_pool_max=int_env("ORACLE_POOL_MAX", 4),
         usage_retention_days=int_env("USAGE_RETENTION_DAYS", 90),
         record_non_2xx=bool_env("RECORD_NON_2XX", False),
+        usage_pending_max_mb=int_env("USAGE_PENDING_MAX_MB", 100),
         admin_password=os.environ.get("ADMIN_PASSWORD", "") or "",
         admin_allowed_ips=_str("ADMIN_ALLOWED_IPS", "127.0.0.1/32,::1/128"),
         data_dir=_str("DATA_DIR", str(PROJECT_DIR / "data")),

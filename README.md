@@ -98,6 +98,14 @@ that key on `/admin`, put one of the remaining keys in `.env` for them.
   stored with `usage_known = 0` and empty token columns. Rows are written off the request path, so
   a slow or down database never affects a response. Rows older than `USAGE_RETENTION_DAYS` are
   pruned. Columns: see `oracle-schema.sql`.
+- **When Oracle is down:** if a row can't be written (database or network down, or Oracle
+  refusing it), it's appended to `data\usage-pending.jsonl`, one JSON row per line, with the
+  request's own timestamp. After the next row that does reach Oracle, the saved rows are sent to
+  Oracle oldest first (up to 500 at a time) and removed from the file. So the table ends up complete
+  and your dashboard sees the outage's traffic at the right times. `proxy.log` notes when saving
+  starts and how many rows were sent. The file stops growing at `USAGE_PENDING_MAX_MB` (100 MB,
+  roughly 300,000 rows); after that, rows are dropped with an error in the log. With no
+  `ORACLE_DSN` at all, nothing is saved.
 - **Logs:** `logs/proxy.log` (daily rotation, `LOG_RETENTION_DAYS`) and `logs/proxy.err`. Each
   request line includes `[client IP]`, the model, the route (govai/local) and the start of the last
   user message (`LOG_PROMPT_PREVIEW`, 0 to turn off). A `done` line gives status, tokens and latency.

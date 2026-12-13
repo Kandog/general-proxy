@@ -61,7 +61,15 @@ class FakeStore:
 
     def __init__(self):
         self.rows: list[dict[str, Any]] = []
+        self.down = False  # like UsageStore when Oracle is unreachable: record() returns False
+        self.fail_after: int | None = None  # accept this many more rows, then go down
 
     def record(self, **row):
+        if self.fail_after is not None:
+            if self.fail_after <= 0:
+                self.down = True
+            self.fail_after -= 1
+        if self.down:
+            return False
         self.rows.append(row)
         return True
